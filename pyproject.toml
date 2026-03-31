@@ -1,0 +1,20 @@
+[project]
+name = "closed-claw-bot"
+version = "0.1.0"
+description = "Telegram <-> AI Coding CLI 消息桥接器"
+authors = [
+    { name = "Your Name", email = "your.email@example.com" }
+]
+dependencies = [
+    "python-telegram-bot[socks]>=20.0",
+    "httpx>=0.24.0",
+]
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+tgbridge = "tgbridge.__main__:main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"

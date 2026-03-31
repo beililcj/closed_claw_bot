@@ -1,72 +1,89 @@
-# Telegram <-> AI Coding CLI 中转器
+# TGBridge: Telegram <-> AI Coding CLI 消息桥接器
 
-目标：手机 Telegram 发一条文本，PC 端自动转发给 AI Coding CLI (如 OpenCode) 执行，并将回复回传。
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 
-## 架构
+**TGBridge** 是一个轻量级的消息桥接工具，它允许开发者通过手机 Telegram 发送指令，远程调用服务器上的 AI Coding CLI 工具（如 OpenCode, Claude Code 等），并实时获得流式回复。
 
-`Phone (Telegram)` -> `Telegram Server` -> `bridge.py` -> `AI Coding CLI (opencode/claude-code/etc.)`
+---
 
-## 当前功能
+## 🚀 核心特性
 
-- 直接转发文本到 CLI (`--format json`)
-- 解析 JSON 事件并提取文本回复
-- 按 chat 维持 session（连续对话上下文）
-- 同一 chat 串行处理，避免并发冲突
-- 长回复自动分段发送
-- 自动/手动代理探测，兼容代理环境
+- **流式实时回复**：采用异步生成器与打字机效果，在 Telegram 手机端实时展示 AI 的思考与回复过程。
+- **工业级架构**：模块化解耦设计，支持 CLI 调用、代理自动探测、多会话并发控制。
+- **现代化分发**：支持标准的 Python 包运行模式，并预置了 `pyproject.toml` 打包规范。
+- **自适应网络**：内置多级代理探测逻辑（SOCKS5/HTTP），确保在各种网络环境下稳定连接 Telegram API。
+- **安全隔离**：支持 Chat ID 白名单过滤，确保只有授权用户能操作服务器。
 
-## 命令
+---
 
-- `/start`：显示中转器说明
-- `/status`：查看 chat_id、session、workdir、cli 路径
-- `/reset`：重置当前 chat 的会话
-- 其他任意文本：直接转发给 CLI
+## 📦 快速开始
 
-## 快速开始
-
-1. 安装依赖
+### 1. 环境准备
+确保您的系统已安装 Python 3.10+，并具备 `opencode` 或类似的 AI CLI 工具。
 
 ```bash
-python3 -m pip install -U "python-telegram-bot[socks]"
+# 克隆仓库
+git clone https://github.com/your-repo/closed-claw_bot.git
+cd closed_claw_bot
+
+# 安装依赖
+pip install .
 ```
 
-2. 启动方式
+### 2. 启动服务
 
-**推荐：直接通过参数启动**
+您可以直接使用 `tgbridge` 命令启动（安装模式），或通过 Python 模块方式运行（开发者模式）。
+
+#### 方式 A：标准启动 (推荐)
 ```bash
-# -to: token, -wd: workdir, -ci: chatid
-python3 bridge.py -to "<your-token>" -wd "/path/to/project" -ci "123456"
+tgbridge -to "<your-bot-token>" -wd "/path/to/project" -ci "123456"
 ```
 
-**或者：通过环境变量启动**
+#### 方式 B：模块运行 (无需安装)
 ```bash
-export TELEGRAM_BOT_TOKEN="<your-token>"
-python3 bridge.py
+python3 -m tgbridge -to "<your-bot-token>" -wd "/path/to/project"
 ```
 
-3. 手机测试
+---
 
-在 Telegram 搜索并进入你的 Bot，发送：
+## 🛠 命令行参数
+
+使用 `tgbridge --help` 查看完整参数说明：
+
+| 短参数 | 长参数 | 描述 | 默认值 |
+| :--- | :--- | :--- | :--- |
+| `-to` | `--token` | Telegram Bot Token | (必填) |
+| `-cc` | `--codingcli` | AI CLI 命令名/路径 | `opencode` |
+| `-wd` | `--workdir` | 项目工作目录 | `os.getcwd()` |
+| `-ci` | `--chatid` | 允许访问的 Chat ID 列表 | (全部允许) |
+| `-pr` | `--proxy` | 手动指定代理地址 | (自动探测) |
+
+---
+
+## 💬 交互命令
+
+- `/start`：验证连接并显示欢迎信息。
+- `/status`：查看当前 Session ID、工作目录及 CLI 状态。
+- `/reset`：重置当前会话，开启全新对话上下文。
+- **普通文本**：直接转发给后端 AI CLI 执行。
+
+---
+
+## 📂 项目结构
+
 ```text
-/start
-/status (获取你的 chat_id)
-帮我写一个 python 的 hello world
+.
+├── tgbridge/          # 核心源代码包
+│   ├── core/          # 执行器、Bot 逻辑、网络层
+│   ├── utils/         # 配置与工具类
+│   └── ui/            # (预留) TUI/GUI 界面层
+├── pyproject.toml     # 现代 Python 编译打包定义
+├── requirements.txt   # 依赖清单
+└── bridge.py          # (已移除) 统一使用 python -m tgbridge 启动
 ```
 
-## 命令行参数
+---
 
-使用 `python3 bridge.py --help` 查看详细说明：
-
-- `-to`, `--token`: Telegram Bot Token
-- `-cc`, `--codingcli`: AI CLI 命令 (默认: `opencode`)
-- `-wd`, `--workdir`: 项目工作目录 (默认: 当前目录)
-- `-ci`, `--chatid`: 允许访问的 Chat ID (建议设置)
-- `-pr`, `--proxy`: 强制指定代理 (如 `socks5://127.0.0.1:7897`)
-
-## 网络排查
-
-如果连接超时，请检查代理：
-```bash
-# 强制指定代理启动
-python3 bridge.py -pr "socks5://127.0.0.1:7897"
-```
+## 📄 开源协议
+本项目采用 [MIT License](LICENSE) 协议。
