@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import sys
+import time
 from urllib.parse import urlparse
 
 import httpx
@@ -79,7 +80,7 @@ def iter_proxy_candidates():
         proxy = normalize_proxy(TG_PROXY_OVERRIDE)
         if proxy:
             yield proxy, "manual/env:TG_PROXY"
-            return  # 如果手动指定了，就不再探测其他了
+            return
 
     seen = set()
     env_keys = ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"]
@@ -167,48 +168,58 @@ def is_chat_allowed(chat_id: int):
     return chat_id in ALLOWED_CHAT_IDS
 
 
-async def send_long_message(update: Update, text: str):
-    if not update.message:
-        return
-    if not text:
-        await update.message.reply_text("(CLI 没有返回文本内容)")
-        return
+class MessageStreamer:
+    """管理 Telegram 消息的流式更新"""
 
-    max_len = 3500
-    for i in range(0, len(text), max_len):
-        await update.message.reply_text(text[i : i + max_len])
+    def __init__(self, update: Update):
+        self.update = update
+        self.message = None
+        self.full_content = ""
+        self.last_update_time = 0
+        self.update_interval = 0.8  # 秒，防止频率限制
+        self.max_len = 4000  # Telegram 上限 4096
 
+    async def _send_or_edit(self, text: str, finalize: bool = False):
+        if not text.strip() and not finalize:
+            return
 
-def parse_opencode_output(stdout_text: str):
-    session_id = None
-    text_parts = []
-    for line in stdout_text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+        display_text = text
+        if finalize:
+            display_text += " ●"  # 结束标志
+
         try:
-            data = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+            if not self.message:
+                self.message = await self.update.message.reply_text(display_text)
+                self.last_update_time = time.time()
+            else:
+                now = time.time()
+                # 只有距离上次更新超过间隔，或者最终完成时，才触发编辑
+                if finalize or (now - self.last_update_time > self.update_interval):
+                    await self.message.edit_text(display_text)
+                    self.last_update_time = now
+        except Exception as e:
+            # 忽略频繁编辑导致的错误，或者内容未改变的错误
+            if "Message is not modified" not in str(e):
+                print(f"Telegram 更新失败: {e}")
 
-        session_id = data.get("sessionID") or session_id
-        if data.get("type") != "text":
-            continue
-        part = data.get("part") or {}
-        text = part.get("text")
-        if text:
-            text_parts.append(text)
-    return "\n".join(text_parts).strip(), session_id
+    async def add_chunk(self, chunk: str):
+        self.full_content += chunk
+        # 如果当前消息太长，开启新消息
+        if len(self.full_content) > self.max_len:
+            await self._send_or_edit(self.full_content, finalize=True)
+            self.message = None
+            self.full_content = ""
+        else:
+            await self._send_or_edit(self.full_content)
+
+    async def finalize(self, error_msg: str = None):
+        if error_msg:
+            self.full_content += f"\n\n[错误]: {error_msg}"
+        await self._send_or_edit(self.full_content, finalize=True)
 
 
-def tail_text(text: str, limit: int = 40):
-    lines = text.splitlines()
-    if len(lines) <= limit:
-        return text
-    return "\n".join(lines[-limit:])
-
-
-async def run_cli(message: str, session_id: str | None):
+async def run_cli_gen(message: str, session_id: str | None):
+    """异步生成器，实时产生 CLI 输出片段"""
     cmd = [AI_CODING_CLI, "run", "--format", "json", "--dir", PROJECT_WORKDIR]
     if session_id:
         cmd += ["--session", session_id]
@@ -220,30 +231,45 @@ async def run_cli(message: str, session_id: str | None):
         stderr=asyncio.subprocess.PIPE,
     )
 
+    last_session_id = session_id
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=CLI_TIMEOUT_SEC)
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                break
+
+            line_str = line.decode("utf-8", errors="replace").strip()
+            if not line_str:
+                continue
+
+            try:
+                data = json.loads(line_str)
+                # 更新 Session ID
+                sid = data.get("sessionID")
+                if sid:
+                    last_session_id = sid
+
+                # 提取文本或思考过程
+                content = ""
+                if data.get("type") in ("text", "thought"):
+                    content = data.get("part", {}).get("text", "")
+                
+                if content:
+                    yield content, last_session_id
+            except json.JSONDecodeError:
+                continue
+
+        # 检查错误输出
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
+        if process.returncode != 0:
+            stderr_text = stderr.decode("utf-8", errors="replace").strip()
+            yield f"\n(CLI 异常退出, code={process.returncode})\n{stderr_text}", last_session_id
+
     except asyncio.TimeoutError:
         process.kill()
-        await process.communicate()
-        return False, f"CLI 执行超时（>{CLI_TIMEOUT_SEC}s）", session_id
-
-    stdout_text = stdout.decode("utf-8", errors="replace")
-    stderr_text = stderr.decode("utf-8", errors="replace")
-    answer, new_session_id = parse_opencode_output(stdout_text)
-    final_session_id = new_session_id or session_id
-
-    if process.returncode != 0:
-        error_tail = tail_text(stderr_text.strip() or stdout_text.strip())
-        return (
-            False,
-            f"CLI 执行失败（exit={process.returncode}）\n\n{error_tail}",
-            final_session_id,
-        )
-
-    if not answer:
-        answer = "(CLI 已执行，但未返回可解析文本)"
-
-    return True, answer, final_session_id
+        yield "\n(执行超时)", last_session_id
+    except Exception as e:
+        yield f"\n(执行异常: {e})", last_session_id
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -254,11 +280,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"未授权 chat_id={chat_id}")
         return
 
-    await update.message.reply_text(
-        "AI Coding 桥接器已启动。\n"
-        "直接发送文本，我会转发给 CLI 并回传结果。\n"
-        "可用命令：/start /reset /status"
-    )
+    await update.message.reply_text("AI Coding 桥接器已就绪。请直接发送指令。")
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -270,7 +292,7 @@ async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     CHAT_SESSIONS.pop(chat_id, None)
-    await update.message.reply_text("会话已重置。下一条消息将开始新会话。")
+    await update.message.reply_text("会话已重置。")
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -283,10 +305,9 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     current_session = CHAT_SESSIONS.get(chat_id, "(无)")
     await update.message.reply_text(
-        f"chat_id={chat_id}\n"
-        f"session={current_session}\n"
-        f"workdir={PROJECT_WORKDIR}\n"
-        f"cli={AI_CODING_CLI}"
+        f"id: {chat_id}\n"
+        f"session: {current_session}\n"
+        f"cli: {AI_CODING_CLI}"
     )
 
 
@@ -296,7 +317,7 @@ async def relay_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     chat_id = update.effective_chat.id
     if not is_chat_allowed(chat_id):
-        await update.message.reply_text(f"未授权 chat_id={chat_id}")
+        await update.message.reply_text(f"未授权")
         return
 
     text = (update.message.text or "").strip()
@@ -305,16 +326,19 @@ async def relay_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     lock = CHAT_LOCKS.setdefault(chat_id, asyncio.Lock())
     if lock.locked():
-        await update.message.reply_text("上一条消息还在处理中，请稍后再发。")
+        await update.message.reply_text("请等待当前任务完成。")
         return
 
     async with lock:
-        await update.message.reply_text(f"收到，正在转发给 {AI_CODING_CLI}...")
+        streamer = MessageStreamer(update)
         session_id = CHAT_SESSIONS.get(chat_id)
-        ok, output, new_session_id = await run_cli(text, session_id)
-        if new_session_id:
-            CHAT_SESSIONS[chat_id] = new_session_id
-        await send_long_message(update, output)
+        
+        async for chunk, new_session_id in run_cli_gen(text, session_id):
+            if new_session_id:
+                CHAT_SESSIONS[chat_id] = new_session_id
+            await streamer.add_chunk(chunk)
+        
+        await streamer.finalize()
 
 
 # --- 启动逻辑 ---
@@ -328,15 +352,10 @@ if not PROXY_URL:
         DIRECT_MODE = True
         PROXY_SOURCE = f"direct ({direct_detail})"
     else:
-        lines = [
-            "未找到可用代理，且直连 Telegram 不可达。",
-            "可用命令行参数 --proxy 或环境变量 TG_PROXY 强制指定。",
-            "代理探测结果:",
-        ]
+        lines = ["未找到可用代理，且直连 Telegram 不可达。"]
         for proxy, source, ok, detail in PROXY_DIAGNOSTICS:
             stat = "OK" if ok else "FAIL"
             lines.append(f"- {stat} {proxy} ({source}) -> {detail}")
-        lines.append(f"- FAIL direct -> {direct_detail}")
         print("\n".join(lines))
         sys.exit(1)
 
@@ -367,16 +386,8 @@ app.add_handler(CommandHandler("reset", reset))
 app.add_handler(CommandHandler("status", status))
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, relay_text))
 
-if DIRECT_MODE:
-    print(f"Bridge is starting without proxy ({PROXY_SOURCE})")
-else:
-    print(f"Bridge is starting with proxy: {PROXY_URL} ({PROXY_SOURCE})")
-print(f"AI Coding CLI: {AI_CODING_CLI}")
-print(f"Project workdir: {PROJECT_WORKDIR}")
-if ALLOWED_CHAT_IDS:
-    print(f"Allowed chat ids: {sorted(ALLOWED_CHAT_IDS)}")
-else:
-    print("Allowed chat ids: all (未限制访问，建议设置以保安全)")
+print(f"Bridge started with {PROXY_SOURCE}")
+print(f"CLI: {AI_CODING_CLI} | Workdir: {PROJECT_WORKDIR}")
 
 if __name__ == "__main__":
     app.run_polling()
